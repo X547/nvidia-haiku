@@ -110,6 +110,9 @@ NvRmMemoryMapping::NvRmMemoryMapping(NvRmMemoryMapping &&other):
 #endif
 {
 	other.fAddress = nullptr;
+#ifdef __HAIKU__
+	other.fArea = -1;
+#endif
 }
 
 NvRmMemoryMapping::~NvRmMemoryMapping()
@@ -121,6 +124,9 @@ NvRmMemoryMapping::~NvRmMemoryMapping()
 
 NvRmMemoryMapping &NvRmMemoryMapping::operator=(NvRmMemoryMapping &&other)
 {
+	if (this == &other) {
+		return *this;
+	}
 	if (IsSet()) {
 		Delete();
 	}
@@ -131,6 +137,10 @@ NvRmMemoryMapping &NvRmMemoryMapping::operator=(NvRmMemoryMapping &&other)
 	fFlags = other.fFlags;
 	fAddress = other.fAddress;
 	fSize = other.fSize;
+#ifdef __HAIKU__
+	fArea = other.fArea;
+	other.fArea = -1;
+#endif
 
 	other.fAddress = nullptr;
 	return *this;
