@@ -136,6 +136,10 @@ static void NvCpuMemFence()
 {
 #if defined(__i386__) || defined(__x86_64__)
 	__asm__ __volatile__("sfence" : : : "memory");
+#elif defined(__riscv)
+	// The GPFIFO, GP_PUT and the doorbell can be device memory (BAR mappings),
+	// which "fence rw,rw" does not order.
+	__asm__ __volatile__("fence iorw,iorw" : : : "memory");
 #else
 	__sync_synchronize();
 #endif
