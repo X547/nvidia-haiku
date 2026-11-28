@@ -479,6 +479,49 @@ void WriteCopyDma(NvCommandBuffer &cmdBuf, NvU32 subch, NvU64 srcGpuAddr, NvU64 
 	}
 }
 
+void WriteCopyRect(
+	NvCommandBuffer &cmdBuf,
+	NvU32 subch,
+	NvU64 srcGpuAddr, NvU32 srcPitch,
+	NvU64 dstGpuAddr, NvU32 dstPitch,
+	NvU32 widthBytes, NvU32 lines,
+	bool flush,
+	bool pipelined
+)
+{
+	if (widthBytes == 0 || lines == 0) {
+		return;
+	}
+
+	NvPushWriter wr = cmdBuf.Push(11);
+	// OFFSET_IN_UPPER .. LINE_COUNT are consecutive.
+	wr.IncMethod(subch, NVC5B5_OFFSET_IN_UPPER, 8);
+	wr.U32((NvU32)(srcGpuAddr >> 32));
+	wr.U32((NvU32)(srcGpuAddr & 0xFFFFFFFFu));
+	wr.U32((NvU32)(dstGpuAddr >> 32));
+	wr.U32((NvU32)(dstGpuAddr & 0xFFFFFFFFu));
+	wr.U32(srcPitch);
+	wr.U32(dstPitch);
+	wr.U32(widthBytes);
+	wr.U32(lines);
+
+	wr.IncMethod(subch, NVC5B5_LAUNCH_DMA, 1);
+	wr.U32(
+		(pipelined
+			? DRF_DEF(C5B5, _LAUNCH_DMA, _DATA_TRANSFER_TYPE, _PIPELINED)
+			: DRF_DEF(C5B5, _LAUNCH_DMA, _DATA_TRANSFER_TYPE, _NON_PIPELINED)) |
+		(flush
+			? DRF_DEF(C5B5, _LAUNCH_DMA, _FLUSH_ENABLE, _TRUE)
+			: DRF_DEF(C5B5, _LAUNCH_DMA, _FLUSH_ENABLE, _FALSE)) |
+		DRF_DEF(C5B5, _LAUNCH_DMA, _SEMAPHORE_TYPE,     _NONE) |
+		DRF_DEF(C5B5, _LAUNCH_DMA, _INTERRUPT_TYPE,     _NONE) |
+		DRF_DEF(C5B5, _LAUNCH_DMA, _SRC_MEMORY_LAYOUT,  _PITCH) |
+		DRF_DEF(C5B5, _LAUNCH_DMA, _DST_MEMORY_LAYOUT,  _PITCH) |
+		DRF_DEF(C5B5, _LAUNCH_DMA, _MULTI_LINE_ENABLE,  _TRUE)
+	);
+	cmdBuf.EndPush(wr);
+}
+
 void WriteCopyBlockLinearToPitch(
 	NvCommandBuffer &cmdBuf,
 	NvU32 subch,
