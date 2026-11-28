@@ -201,6 +201,23 @@ void WriteSetObject(NvCommandBuffer &cmdBuf, NvU32 subch, NvU32 classId, NvU32 e
 // reserving a fresh Push per batch so copies of any size fit.
 void WriteCopyDma(NvCommandBuffer &cmdBuf, NvU32 subch, NvU64 srcGpuAddr, NvU64 dstGpuAddr, NvU64 size);
 
+// Emit a copy of a `widthBytes` by `lines` rectangle between two pitch-linear
+// surfaces, through a TURING_DMA_COPY_A (or compatible) object bound to
+// `subch`. The addresses point at the top left of the rectangle in each
+// surface; lines are `srcPitch` and `dstPitch` bytes apart. With `flush` false
+// the writes are not flushed when the copy is done, for all but the last of a
+// batch of copies. With `pipelined` the copy may overlap the previous one, which
+// must then not touch the same memory.
+void WriteCopyRect(
+	NvCommandBuffer &cmdBuf,
+	NvU32 subch,
+	NvU64 srcGpuAddr, NvU32 srcPitch,
+	NvU64 dstGpuAddr, NvU32 dstPitch,
+	NvU32 widthBytes, NvU32 lines,
+	bool flush = true,
+	bool pipelined = false
+);
+
 // Emit a copy out of a block-linear surface into a pitch-linear one, through
 // a TURING_DMA_COPY_A (or compatible) object bound to `subch`. The source is
 // `srcPitch` bytes wide (a multiple of the 64-byte GOB width) and `srcHeight`
