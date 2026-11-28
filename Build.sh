@@ -1,9 +1,12 @@
 #!/bin/bash
 set -e
 
+arch="$(getarch)"
 baseDir="$PWD"
-buildBaseDir="$PWD/build.$(getarch)"
-installDir="$PWD/install.$(getarch)"
+buildBaseDir="$PWD/build.$arch"
+installDir="$PWD/install.$arch"
+packagesDir="/boot/data/packages"
+openGpuKernelModulesDir="$packagesDir/nvidia/open-gpu-kernel-modules-570.86.16"
 
 function buildProject {
 	projectName="$1"
@@ -23,23 +26,34 @@ function buildProject {
 buildProject nvrm_sdk
 buildProject nvrm_cpp_sdk
 buildProject nvidia_gsp
+# The accelerant needs nvrm-helpers-cpp from NvRmDemos.
+buildProject NvRmDemos
 buildProject accelerant
-buildProject NvKmsTest
-buildProject VideoStreamsWsi
+buildProject NvKmsDemos
+buildProject tools/NvidiaMonitor
+buildProject NvDecPlugin
+
+case "$arch" in
+	riscv64)
+		# No Rust (NVK) and no Vulkan stack yet.
+		exit 0
+		;;
+esac
+
 buildProject mesa-nvk \
-	-Dpkg_config_path="/boot/data/packages/llvm-project/build-libclc.x86_64/install/share/pkgconfig:/boot/data/packages/SPIRV-LLVM-Translator/build.x86_64/install/lib/pkgconfig:/boot/data/packages/Vulkan/SPIRV-Tools/build.x86_64/install/lib/pkgconfig" \
+	-Dpkg_config_path="$packagesDir/SPIRV-LLVM-Translator/build.$arch/install/lib/pkgconfig:$packagesDir/Vulkan/SPIRV-Tools/build.$arch/install/lib/pkgconfig" \
+	-Dnvk-nvrm-source-path="$openGpuKernelModulesDir" \
 	-Dgallium-drivers= \
 	-Dvulkan-drivers=nouveau \
-	-Dplatforms=wayland \
+	-Dplatforms= \
 	-Dgallium-rusticl=false \
 	-Degl=disabled \
 	-Dglvnd=disabled \
 	-Dglx=disabled \
 	-Ddisplay-info=disabled
 buildProject mesa-zink \
-	-Dpkg_config_path="/boot/data/packages/libglvnd/build.x86_64/install/develop/lib/pkgconfig:/boot/data/packages/Vulkan/SPIRV-Tools/build.x86_64/install/lib/pkgconfig" \
+	-Dpkg_config_path="$packagesDir/libglvnd/build.$arch/install/develop/lib/pkgconfig:$packagesDir/Vulkan/SPIRV-Tools/build.$arch/install/lib/pkgconfig" \
 	-Dplatforms=haiku \
-	-Dgallium-opencl=disabled \
 	-Dgallium-rusticl=false \
 	-Dgallium-drivers=zink \
 	-Dglx=disabled \
