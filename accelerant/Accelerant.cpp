@@ -1,5 +1,7 @@
 #include <Accelerant.h>
+#include <driver_settings.h>
 
+#include <memory>
 #include <vector>
 
 #include <ErrorUtils.h>
@@ -11,6 +13,7 @@
 
 #include "NvUtils.h"
 #include "NvKmsBitmap.h"
+#include "IndirectFramebuffer.h"
 
 extern "C" {
 #include "ctrl/ctrl2080/ctrl2080gpu.h" // NV2080_CTRL_CMD_GPU_GET_NAME_STRING
@@ -110,6 +113,15 @@ private:
 	NvKmsDpyAttributeDpmsValue fDpmsState = NV_KMS_DPY_ATTRIBUTE_DPMS_ON;
 	NvKmsBitmap fOldFramebuffer, fFramebuffer;
 
+	// With the indirect framebuffer, app_server draws into a write buffer in
+	// system memory and presents rectangles of it (B_PRESENT_FRAME_BUFFER), and
+	// fFramebuffer is not set. The previous one is kept, as fOldFramebuffer, until
+	// the next mode set. It needs the hardware cursor.
+	bool fIndirectEnabled = false;
+	bool fHardwareCursorEnabled = false;
+	IndirectFramebuffer::Options fIndirectOptions;
+	std::unique_ptr<IndirectFramebuffer> fOldIndirect, fIndirect;
+
 	NvKmsBitmap fCursor, fNewCursor;
 	struct {
 		int32 x;
@@ -119,6 +131,7 @@ private:
 
 	NvAccelerant(int devFd);
 
+	void LoadSettings();
 	NVDpyId FindConnectedDisplay(NVDpyIdList validDpys);
 	bool ValidateMode(const NvKmsMode &mode);
 
@@ -153,6 +166,13 @@ public:
 	void ShowCursor(bool isVisible);
 	void SetCursorShape(uint16 width, uint16 height, uint16 hotX, uint16 hotY, const uint8* andMask, const uint8* xorMask);
 	void SetCursorBitmap(uint16 width, uint16 height, uint16 hotX, uint16 hotY, color_space colorSpace, uint16 bytesPerRow, const uint8* bitmapData);
+
+	bool IndirectEnabled() const {return fIndirectEnabled;}
+	bool HardwareCursorEnabled() const {return fHardwareCursorEnabled || fIndirectEnabled;}
+	void GetReadFrameBufferConfig(frame_buffer_config* frameBuffer);
+	void GetWriteFrameBufferConfig(frame_buffer_config* frameBuffer);
+	void PresentFrameBuffer(const fill_rect_params* rects, uint32 rectCount);
+	void ReadFrameBuffer(const fill_rect_params* rects, uint32 rectCount);
 };
 
 
@@ -164,6 +184,8 @@ NvAccelerant::NvAccelerant(int devFd):
 	fRmDev(fRm, 0), // TODO: do not hardcode rmDeviceId
 	fKmsDev(fKms, 0)
 {
+	LoadSettings();
+
 	if (!(fKmsDev.Info().numDisps > 0)) {
 		RaiseErrno(ENODEV);
 	}
@@ -217,6 +239,29 @@ NvAccelerant::NvAccelerant(int devFd):
 		}
 		fModeList.push_back(params.reply.mode);
 	}
+}
+
+// ~/config/settings/kernel/drivers/nvidia_gsp, driver settings format:
+//
+//   indirect_framebuffer true        # app_server draws into system memory and
+//                                    # presents through the framebuffer copy hooks
+//   indirect_framebuffer_debug true  # statistics and verification in the syslog
+//   hardware_cursor true             # also without indirect_framebuffer
+//
+// indirect_framebuffer always uses the hardware cursor.
+void NvAccelerant::LoadSettings()
+{
+	void *settings = load_driver_settings("nvidia_gsp");
+	if (settings == nullptr) {
+		return;
+	}
+	fIndirectEnabled = get_driver_boolean_parameter(settings, "indirect_framebuffer", false, true);
+	fIndirectOptions.debug = get_driver_boolean_parameter(settings, "indirect_framebuffer_debug", false, true);
+	fHardwareCursorEnabled = get_driver_boolean_parameter(settings, "hardware_cursor", false, true);
+	unload_driver_settings(settings);
+	debug_printf("nvidia_gsp: indirect framebuffer %s%s, hardware cursor %s\n",
+		fIndirectEnabled ? "enabled" : "disabled", fIndirectOptions.debug ? " (debug)" : "",
+		HardwareCursorEnabled() ? "enabled" : "disabled");
 }
 
 NVDpyId NvAccelerant::FindConnectedDisplay(NVDpyIdList validDpys)
@@ -445,7 +490,35 @@ void NvAccelerant::SetDisplayMode(display_mode* modeToSet)
 		}
 	}
 
-	NvKmsBitmap newFramebuffer(fRmDev, fKmsDev, modeToSet->virtual_width, modeToSet->virtual_height, (color_space)modeToSet->space);
+	std::unique_ptr<IndirectFramebuffer> newIndirect;
+	if (fIndirectEnabled) {
+		// app_server uses the copy hooks once it found them, so a failure here
+		// fails the mode set instead of falling back to direct access.
+		if (modeToSet->space != B_RGB32) {
+			debug_printf("[!] nvidia_gsp: the indirect framebuffer needs B_RGB32\n");
+			RaiseErrno(EINVAL);
+		}
+		newIndirect = std::make_unique<IndirectFramebuffer>(
+			fRmDev,
+			fKmsDev,
+			fHead,
+			modeToSet->virtual_width,
+			modeToSet->virtual_height,
+			fIndirectOptions
+		);
+	}
+	NvKmsBitmap newFramebuffer;
+	if (newIndirect == nullptr) {
+		newFramebuffer = NvKmsBitmap(fRmDev, fKmsDev, modeToSet->virtual_width, modeToSet->virtual_height, (color_space)modeToSet->space);
+	}
+	const NvKmsSurface &newSurface =
+		newIndirect != nullptr ? newIndirect->FrontSurface() : newFramebuffer.Surface();
+
+	// The worker of the current indirect framebuffer flips, which must not race
+	// the mode set.
+	if (fIndirect != nullptr) {
+		fIndirect->Stop();
+	}
 
 	{
 		NvKmsSetModeParams params {};
@@ -458,16 +531,37 @@ void NvAccelerant::SetDisplayMode(display_mode* modeToSet)
 		params.request.disp[0].head[0].modeValidationParams.overrides = NVKMS_MODE_VALIDATION_NO_RRX1K_CHECK;
 		params.request.disp[0].head[0].viewPortOut = {.x = 0, .y = 0, .width = modeToSet->timing.h_display, .height = modeToSet->timing.v_display};
 		params.request.disp[0].head[0].viewPortSizeIn = {.width = modeToSet->timing.h_display, .height = modeToSet->timing.v_display};
-		params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].surface.handle[0] = newFramebuffer.Surface().Get();
+		params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].surface.handle[0] = newSurface.Get();
 		params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].surface.specified = true;
-		params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].sizeIn.val = {.width = newFramebuffer.Width(), .height = newFramebuffer.Height()};
+		params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].sizeIn.val = {.width = modeToSet->virtual_width, .height = modeToSet->virtual_height};
 		params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].sizeIn.specified = true;
-		params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].sizeOut.val = {.width = newFramebuffer.Width(), .height = newFramebuffer.Height()};
+		params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].sizeOut.val = {.width = modeToSet->virtual_width, .height = modeToSet->virtual_height};
 		params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].sizeOut.specified = true;
+		if (newIndirect != nullptr) {
+			// The first present waits for the mode set to be shown.
+			newIndirect->FillFrontNotifier(params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].completionNotifier.val);
+			params.request.disp[0].head[0].flip.layer[NVKMS_MAIN_LAYER].completionNotifier.specified = true;
+		}
+		if (HardwareCursorEnabled() && fCursorVisible && fCursor.IsSet()) {
+			// The cursor is set in the same commit as the mode.
+			auto &cursor = params.request.disp[0].head[0].flip.cursor;
+			cursor.image.surfaceHandle[0] = fCursor.Surface().Get();
+			cursor.image.cursorCompParams.blendingMode[0] = NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_ALPHA;
+			cursor.image.cursorCompParams.blendingMode[1] = NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_ALPHA;
+			cursor.imageSpecified = true;
+			cursor.position = {
+				.x = (NvS16)(fCursorPos.x - fCursorHotSpot.x),
+				.y = (NvS16)(fCursorPos.y - fCursorHotSpot.y),
+			};
+			cursor.positionSpecified = true;
+		}
 
 		try {
 			fKms.Control(NVKMS_IOCTL_SET_MODE, &params, sizeof(params));
 		} catch (const std::system_error&) {
+			if (fIndirect != nullptr) {
+				fIndirect->Start(false);
+			}
 			debug_printf("[!] NvAccelerant: SetMode failed\n");
 			debug_printf("  status: %d\n", params.reply.status);
 			debug_printf("  disp[0].status: %d\n", params.reply.disp[0].status);
@@ -479,6 +573,11 @@ void NvAccelerant::SetDisplayMode(display_mode* modeToSet)
 
 	fOldFramebuffer = std::move(fFramebuffer);
 	fFramebuffer = std::move(newFramebuffer);
+	fOldIndirect = std::move(fIndirect);
+	fIndirect = std::move(newIndirect);
+	if (fIndirect != nullptr) {
+		fIndirect->Start(true);
+	}
 }
 
 void NvAccelerant::GetDisplayMode(display_mode* currentMode)
@@ -495,12 +594,55 @@ void NvAccelerant::GetFrameBufferConfig(frame_buffer_config* frameBuffer)
 {
 	debug_printf("NvAccelerant::GetFrameBufferConfig\n");
 
+	if (fIndirect != nullptr) {
+		// No direct access: app_server uses the read and write buffers.
+		frameBuffer->frame_buffer = nullptr;
+		frameBuffer->frame_buffer_dma = nullptr;
+		frameBuffer->bytes_per_row = fIndirect->BytesPerRow();
+		return;
+	}
 	if (!fFramebuffer.IsSet()) {
 		RaiseErrno(ENOENT);
 	}
 	frameBuffer->frame_buffer = fFramebuffer.Bits();
 	frameBuffer->frame_buffer_dma = nullptr;
 	frameBuffer->bytes_per_row = fFramebuffer.BytesPerRow();
+}
+
+void NvAccelerant::GetReadFrameBufferConfig(frame_buffer_config* frameBuffer)
+{
+	debug_printf("NvAccelerant::GetReadFrameBufferConfig\n");
+
+	if (fIndirect == nullptr) {
+		RaiseErrno(ENOENT);
+	}
+	fIndirect->GetReadConfig(*frameBuffer);
+}
+
+void NvAccelerant::GetWriteFrameBufferConfig(frame_buffer_config* frameBuffer)
+{
+	debug_printf("NvAccelerant::GetWriteFrameBufferConfig\n");
+
+	if (fIndirect == nullptr) {
+		RaiseErrno(ENOENT);
+	}
+	fIndirect->GetWriteConfig(*frameBuffer);
+}
+
+void NvAccelerant::PresentFrameBuffer(const fill_rect_params* rects, uint32 rectCount)
+{
+	if (fIndirect == nullptr) {
+		RaiseErrno(ENOENT);
+	}
+	fIndirect->Present(rects, rectCount);
+}
+
+void NvAccelerant::ReadFrameBuffer(const fill_rect_params* rects, uint32 rectCount)
+{
+	if (fIndirect == nullptr) {
+		RaiseErrno(ENOENT);
+	}
+	fIndirect->Read(rects, rectCount);
 }
 
 void NvAccelerant::GetPixelClockLimits(display_mode* dm, uint32* low, uint32* high)
@@ -690,7 +832,33 @@ void NvAccelerant::UpdateCursor(bool updateImage, bool updatePos)
 
 void NvAccelerant::SetCursorShape(uint16 width, uint16 height, uint16 hotX, uint16 hotY, const uint8* andMask, const uint8* xorMask)
 {
-	RaiseErrno(ENOSYS);
+	// Monochrome masks, rows padded to bytes:
+	//   AND XOR
+	//    0   0  white
+	//    0   1  black
+	//    1   0  transparent
+	//    1   1  inverted, shown as black
+	if (width == 0 || height == 0 || width > 64 || height > 64) {
+		RaiseErrno(EINVAL);
+	}
+	const uint32 maskBytesPerRow = (width + 7) / 8;
+	std::vector<uint32> pixels(size_t(width) * height);
+	for (uint32 y = 0; y < height; y++) {
+		for (uint32 x = 0; x < width; x++) {
+			const uint32 byte = y * maskBytesPerRow + x / 8;
+			const uint8 bit = 0x80 >> (x % 8);
+			const bool andBit = (andMask[byte] & bit) != 0;
+			const bool xorBit = (xorMask[byte] & bit) != 0;
+			uint32 pixel;
+			if (xorBit) {
+				pixel = 0xff000000;
+			} else {
+				pixel = andBit ? 0x00000000 : 0xffffffff;
+			}
+			pixels[size_t(y) * width + x] = pixel;
+		}
+	}
+	SetCursorBitmap(width, height, hotX, hotY, B_RGBA32, width * 4, (const uint8*)pixels.data());
 }
 
 void NvAccelerant::SetCursorBitmap(uint16 width, uint16 height, uint16 hotX, uint16 hotY, color_space colorSpace, uint16 bytesPerRow, const uint8* bitmapData)
@@ -713,14 +881,36 @@ void NvAccelerant::SetCursorBitmap(uint16 width, uint16 height, uint16 hotX, uin
 		cursorHeight = 32;
 	}
 
-	NvKmsBitmap newCursor(fRmDev, fKmsDev, cursorWidth, cursorHeight, colorSpace);
-	memset(newCursor.Bits(), 0, newCursor.BitsLength());
+	if (colorSpace != B_RGBA32 && colorSpace != B_RGB32) {
+		RaiseErrno(EINVAL);
+	}
+
+	// The cursor is blended with premultiplied alpha; B_RGBA32 is not
+	// premultiplied, B_RGB32 is opaque. The surface is written through the BAR,
+	// so each line is composed first and copied at once.
+	NvKmsBitmap newCursor(fRmDev, fKmsDev, cursorWidth, cursorHeight, B_RGBA32);
+	std::vector<uint32> line(cursorWidth);
 	auto dstLine = (uint8*)newCursor.Bits();
-	auto srcLine = bitmapData;
-	for (int32 y = 0; y < height; y++) {
-		memcpy(dstLine, srcLine, 4*width /* FIXME */);
+	for (int32 y = 0; y < cursorHeight; y++) {
+		std::fill(line.begin(), line.end(), 0);
+		if (y < height) {
+			auto src = (const uint32*)(bitmapData + size_t(y) * bytesPerRow);
+			for (int32 x = 0; x < width; x++) {
+				uint32 pixel = src[x];
+				if (colorSpace == B_RGB32) {
+					pixel |= 0xff000000;
+				} else {
+					const uint32 alpha = pixel >> 24;
+					const uint32 r = ((pixel >> 16) & 0xff) * alpha / 255;
+					const uint32 g = ((pixel >> 8) & 0xff) * alpha / 255;
+					const uint32 b = (pixel & 0xff) * alpha / 255;
+					pixel = (alpha << 24) | (r << 16) | (g << 8) | b;
+				}
+				line[x] = pixel;
+			}
+		}
+		memcpy(dstLine, line.data(), cursorWidth * 4);
 		dstLine += newCursor.BytesPerRow();
-		srcLine += bytesPerRow;
 	}
 
 	fNewCursor = std::move(newCursor);
@@ -951,8 +1141,71 @@ _EXPORT void *get_accelerant_hook(uint32 feature, void *data)
 			return (void*)fn;
 		}
 
-#if 0
+		case B_GET_READ_FRAME_BUFFER_CONFIG: {
+			if (NvAccelerant::Instance() == nullptr || !NvAccelerant::Instance()->IndirectEnabled()) {
+				return nullptr;
+			}
+			get_read_frame_buffer_config fn = [](frame_buffer_config* frameBuffer) {
+				try {
+					NvAccelerant::Instance()->GetReadFrameBufferConfig(frameBuffer);
+					return B_OK;
+				} catch (const std::system_error &ex) {
+					debug_printf("[!] nvidia_gsp: %s\n", ex.what());
+					return ToErrorCode(ex);
+				}
+			};
+			return (void*)fn;
+		}
+		case B_GET_WRITE_FRAME_BUFFER_CONFIG: {
+			if (NvAccelerant::Instance() == nullptr || !NvAccelerant::Instance()->IndirectEnabled()) {
+				return nullptr;
+			}
+			get_write_frame_buffer_config fn = [](frame_buffer_config* frameBuffer) {
+				try {
+					NvAccelerant::Instance()->GetWriteFrameBufferConfig(frameBuffer);
+					return B_OK;
+				} catch (const std::system_error &ex) {
+					debug_printf("[!] nvidia_gsp: %s\n", ex.what());
+					return ToErrorCode(ex);
+				}
+			};
+			return (void*)fn;
+		}
+		case B_PRESENT_FRAME_BUFFER: {
+			if (NvAccelerant::Instance() == nullptr || !NvAccelerant::Instance()->IndirectEnabled()) {
+				return nullptr;
+			}
+			present_frame_buffer fn = [](const fill_rect_params* rects, uint32 rectCount) {
+				try {
+					NvAccelerant::Instance()->PresentFrameBuffer(rects, rectCount);
+					return B_OK;
+				} catch (const std::system_error &ex) {
+					debug_printf("[!] nvidia_gsp: %s\n", ex.what());
+					return ToErrorCode(ex);
+				}
+			};
+			return (void*)fn;
+		}
+		case B_READ_FRAME_BUFFER: {
+			if (NvAccelerant::Instance() == nullptr || !NvAccelerant::Instance()->IndirectEnabled()) {
+				return nullptr;
+			}
+			read_frame_buffer fn = [](const fill_rect_params* rects, uint32 rectCount) {
+				try {
+					NvAccelerant::Instance()->ReadFrameBuffer(rects, rectCount);
+					return B_OK;
+				} catch (const std::system_error &ex) {
+					debug_printf("[!] nvidia_gsp: %s\n", ex.what());
+					return ToErrorCode(ex);
+				}
+			};
+			return (void*)fn;
+		}
+
 		case B_MOVE_CURSOR: {
+			if (NvAccelerant::Instance() == nullptr || !NvAccelerant::Instance()->HardwareCursorEnabled()) {
+				return nullptr;
+			}
 			move_cursor fn = [](uint16 x, uint16 y) {
 				try {
 					NvAccelerant::Instance()->MoveCursor(x, y);
@@ -962,8 +1215,10 @@ _EXPORT void *get_accelerant_hook(uint32 feature, void *data)
 			};
 			return (void*)fn;
 		}
-#if 0
 		case B_SET_CURSOR_SHAPE: {
+			if (NvAccelerant::Instance() == nullptr || !NvAccelerant::Instance()->HardwareCursorEnabled()) {
+				return nullptr;
+			}
 			set_cursor_shape fn = [](uint16 width, uint16 height, uint16 hotX, uint16 hotY, const uint8* andMask, const uint8* xorMask) {
 				try {
 					NvAccelerant::Instance()->SetCursorShape(width, height, hotX, hotY, andMask, xorMask);
@@ -975,8 +1230,10 @@ _EXPORT void *get_accelerant_hook(uint32 feature, void *data)
 			};
 			return (void*)fn;
 		}
-#endif
 		case B_SHOW_CURSOR: {
+			if (NvAccelerant::Instance() == nullptr || !NvAccelerant::Instance()->HardwareCursorEnabled()) {
+				return nullptr;
+			}
 			show_cursor fn = [](bool isVisible) {
 				try {
 					NvAccelerant::Instance()->ShowCursor(isVisible);
@@ -987,6 +1244,9 @@ _EXPORT void *get_accelerant_hook(uint32 feature, void *data)
 			return (void*)fn;
 		}
 		case B_SET_CURSOR_BITMAP: {
+			if (NvAccelerant::Instance() == nullptr || !NvAccelerant::Instance()->HardwareCursorEnabled()) {
+				return nullptr;
+			}
 			set_cursor_bitmap fn = [](uint16 width, uint16 height, uint16 hotX, uint16 hotY, color_space colorSpace, uint16 bytesPerRow, const uint8* bitmapData) {
 				try {
 					NvAccelerant::Instance()->SetCursorBitmap(width, height, hotX, hotY, colorSpace, bytesPerRow, bitmapData);
@@ -998,7 +1258,6 @@ _EXPORT void *get_accelerant_hook(uint32 feature, void *data)
 			};
 			return (void*)fn;
 		}
-#endif
 
 		default:
 			return nullptr;
