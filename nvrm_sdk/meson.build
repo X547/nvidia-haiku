@@ -20,7 +20,7 @@ dep_nvrm = declare_dependency(
 
 lib_nv_kernel = static_library('nv-kernel',
 	objects: [
-		'open-gpu-kernel-modules/src/nvidia/_out/Haiku_x86_64/nv-kernel.o',
+		'open-gpu-kernel-modules/src/nvidia/_out/Haiku_' + host_machine.cpu_family() + '/nv-kernel.o',
 	],
 	install: true,
 	install_dir: 'develop/lib',
@@ -28,7 +28,7 @@ lib_nv_kernel = static_library('nv-kernel',
 
 lib_nv_modeset_kernel = static_library('nv-modeset-kernel',
 	objects: [
-		'open-gpu-kernel-modules/src/nvidia-modeset/_out/Haiku_x86_64/nv-modeset-kernel.o',
+		'open-gpu-kernel-modules/src/nvidia-modeset/_out/Haiku_' + host_machine.cpu_family() + '/nv-modeset-kernel.o',
 	],
 	install: true,
 	install_dir: 'develop/lib',
