@@ -64,6 +64,7 @@ demos = {
 	'NvRmUserMemoryDemo':      ['NvRmUserMemoryDemo.cpp'],
 	'NvRmUserMemoryMapDemo':   ['NvRmUserMemoryMapDemo.cpp'],
 	'NvRmComputeDemo':         ['NvRmComputeDemo.cpp'],
+	'NvRmUploadBench':         ['NvRmUploadBench.cpp'],
 }
 
 foreach name, sources : demos
