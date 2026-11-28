@@ -7,7 +7,7 @@ cpp = meson.get_compiler('cpp')
 dep_nvrm_client_cpp = dependency('nvrm-client-cpp')
 dep_nvkms_client_cpp = dependency('nvkms-client-cpp')
 # Channel, copy engine and semaphore helpers of NvRmDemos, and the NVKMS
-# completion notifier helpers (nvkms-sync.c), for the scanout helpers.
+# completion notifier helpers (nvkms-sync.c), for the indirect framebuffer.
 dep_nvrm_helpers_cpp = dependency('nvrm-helpers-cpp')
 dep_nvkms_common = dependency('nvkms-common')
 
@@ -19,8 +19,10 @@ shared_module('nvidia_gsp',
 	'Accelerant.cpp',
 	'NvUtils.cpp',
 	'NvKmsBitmap.cpp',
+	'IndirectFramebuffer.cpp',
 	'ScanoutUtils.cpp',
 	dependencies: [
+		dep_be,
 		dep_nvrm_client_cpp,
 		dep_nvkms_client_cpp,
 		dep_nvrm_helpers_cpp,
