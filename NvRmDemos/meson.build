@@ -50,7 +50,12 @@ install_headers('NvCommandBuffer.h', subdir: 'nvrm-helpers')
 install_headers('NvSemSurf.h',       subdir: 'nvrm-helpers')
 install_headers('NvCanvas2D.h',      subdir: 'nvrm-helpers')
 install_headers('NvCompute.h',       subdir: 'nvrm-helpers')
-install_headers('shaders/FillShader.h', 'shaders/Nv12ToRgb32Shader.h', subdir: 'nvrm-helpers/shaders')
+install_headers(
+	'shaders/FillShader.h', 'shaders/FillSm75Shader.h',
+	'shaders/Nv12ToRgb32Shader.h', 'shaders/Nv12ToRgb32Sm75Shader.h',
+	'shaders/P010ToRgb32Shader.h', 'shaders/P010ToRgb32Sm75Shader.h',
+	subdir: 'nvrm-helpers/shaders',
+)
 
 demos = {
 	'NvRmChannelDemo':         ['NvRmChannelDemo.cpp'],
@@ -106,10 +111,13 @@ executable('NvRmCanvasGuiDemo',
 
 dep_vulkan = dependency('vulkan', required: false)
 if dep_vulkan.found()
+	# Exports its __ioctl, which NVK's calls are bound to for --sm; it
+	# needs only the resman headers.
 	executable('NvShaderDump',
 		'tools/NvShaderDump.cpp',
-		dependencies: [dep_vulkan],
+		dependencies: [dep_vulkan, dep_nvrm_common.partial_dependency(compile_args: true, includes: true)],
 		gnu_symbol_visibility: 'hidden',
+		export_dynamic: true,
 		install: true,
 	)
 endif

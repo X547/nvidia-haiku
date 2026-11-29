@@ -1,9 +1,12 @@
 // NvRmNv12ToRgbDemo
 //
 // Converts an NV12 picture to B, G, R, A bytes with a compute shader
-// (shaders/nv12_to_rgb32.comp, as shaders/Nv12ToRgb32Shader.h), launched
-// through the compute class as in NvRmComputeDemo, and compares the result
-// byte for byte with the CPU conversion NvDecPlugin uses.
+// (shaders/nv12_to_rgb32.comp, as shaders/Nv12ToRgb32Shader.h for SM 86 and
+// Nv12ToRgb32Sm75Shader.h for SM 75), launched through the compute class as
+// in NvRmComputeDemo, and compares the result byte for byte with the CPU
+// conversion NvDecPlugin uses. The same picture as P010, with made-up bottom
+// bytes, goes through the P010 build of the shader and must come out the
+// same, as NvDecPlugin's CPU conversion keeps only the top bytes.
 //
 //   NvRmNv12ToRgbDemo [<picture.nv12> <width> <height> [<out.png>]]
 //
@@ -46,6 +49,9 @@ extern "C" {
 #include "NvCompute.h"
 #include "NvGpuMemory.h"
 #include "shaders/Nv12ToRgb32Shader.h"
+#include "shaders/Nv12ToRgb32Sm75Shader.h"
+#include "shaders/P010ToRgb32Shader.h"
+#include "shaders/P010ToRgb32Sm75Shader.h"
 
 
 // The shader's push constants (std430).
@@ -134,9 +140,11 @@ class Demo {
 private:
 	NvChannel fChannel;
 	NvCommandBuffer fCmdBuf;
+	NvU32 fComputeClass;
 	NvRmObject fCompute;
 	NvRmObject fCopy;
 	NvComputeProgram fProgram;
+	NvComputeProgram fProgram16;
 	NvGpuMemory fSlot;
 	NvGpuMemory fReports;
 	NvU64 fSequence {};
@@ -144,6 +152,7 @@ private:
 	NvU32 fWidth, fHeight, fPitch;
 	NvU64 fPlanesSize, fPixelsSize;
 	NvGpuMemory fPlanesSystem, fPlanesVideo, fPixelsSystem, fPixelsVideo;
+	NvGpuMemory fPlanes16; // the same picture as P010, in system memory
 
 	volatile Report *Reports() const {return (volatile Report*)fReports.CpuAddr();}
 
@@ -168,9 +177,13 @@ public:
 	Demo(NvRmDevice &dev, NvU32 width, NvU32 height):
 		fChannel(dev),
 		fCmdBuf(fChannel),
-		fCompute(fChannel.Channel().Alloc(PickComputeClass(dev), nullptr, 0)),
+		fComputeClass(PickComputeClass(dev)),
+		fCompute(fChannel.Channel().Alloc(fComputeClass, nullptr, 0)),
 		fCopy(fChannel.Channel().Alloc(PickCopyClass(dev), nullptr, 0)),
-		fProgram(dev, fChannel.VaSpace(), kNv12ToRgb32Shader),
+		fProgram(dev, fChannel.VaSpace(), fComputeClass,
+			PickComputeShader(dev, {&kNv12ToRgb32Shader, &kNv12ToRgb32Sm75Shader})),
+		fProgram16(dev, fChannel.VaSpace(), fComputeClass,
+			PickComputeShader(dev, {&kP010ToRgb32Shader, &kP010ToRgb32Sm75Shader})),
 		fWidth(width),
 		fHeight(height),
 		fPitch((width + 63) & ~63u)
@@ -181,19 +194,32 @@ public:
 		fPlanesSize = ((NvU64)fPitch * height * 3 / 2 + 0x1fff) & ~(NvU64)0xfff;
 		fPixelsSize = ((NvU64)width * 4 * height + 0xfff) & ~(NvU64)0xfff;
 		fPlanesSystem.AllocSystem(dev, fChannel.VaSpace(), fPlanesSize, 0x1000, true);
+		fPlanes16.AllocSystem(dev, fChannel.VaSpace(), fPlanesSize * 2, 0x1000, true);
 		fPlanesVideo.AllocLocal(dev, fChannel.VaSpace(), fPlanesSize, 0x10000);
 		fPixelsSystem.AllocSystem(dev, fChannel.VaSpace(), fPixelsSize, 0x1000, true);
 		fPixelsVideo.AllocLocal(dev, fChannel.VaSpace(), fPixelsSize, 0x10000);
 
-		WriteComputeInit(fCmdBuf, PickComputeClass(dev));
+		WriteComputeInit(fCmdBuf, fComputeClass);
 		WriteSetObject(fCmdBuf, kCopySubch, PickCopyClass(dev));
 		Finish();
 	}
 
+	const NvComputeShader &Shader() const {return fProgram.Shader();}
 	NvU32 Pitch() const {return fPitch;}
 	NvU8 *Luma() const {return (NvU8*)fPlanesSystem.CpuAddr();}
 	NvU8 *Chroma() const {return Luma() + (size_t)fPitch * fHeight;}
 	const NvU8 *Pixels() const {return (const NvU8*)fPixelsSystem.CpuAddr();}
+
+	// Make the P010 picture from the NV12 one: the eight-bit samples are the
+	// top bytes, the bottom bytes are made up and must not matter.
+	void MakeP010()
+	{
+		const NvU8 *from = Luma();
+		NvU16 *to = (NvU16*)fPlanes16.CpuAddr();
+		for (size_t i = 0; i < (size_t)fPitch * fHeight * 3 / 2; i++) {
+			to[i] = (NvU16)(from[i] << 8 | ((i * 37) & 0xff));
+		}
+	}
 
 	// Put the picture in system memory into video memory too.
 	void Upload()
@@ -206,18 +232,21 @@ public:
 	// what ends up in video memory is copied to system memory afterwards so
 	// it can be checked. Returns the GPU time of the conversion, ns, with
 	// `timeCopy` including that copy.
-	NvU64 Convert(bool planesInVideo, bool pixelsInVideo, const Coefficients &c, bool timeCopy = false)
+	NvU64 Convert(bool planesInVideo, bool pixelsInVideo, const Coefficients &c, bool timeCopy = false,
+		bool p010 = false)
 	{
-		const NvGpuMemory &planes = planesInVideo ? fPlanesVideo : fPlanesSystem;
+		const NvGpuMemory &planes = p010 ? fPlanes16 : (planesInVideo ? fPlanesVideo : fPlanesSystem);
+		const NvComputeProgram &program = p010 ? fProgram16 : fProgram;
+		const NvU32 planesPitch = p010 ? fPitch * 2 : fPitch;
 		const NvGpuMemory &pixels = pixelsInVideo ? fPixelsVideo : fPixelsSystem;
 		memset(fPixelsSystem.CpuAddr(), 0xcc, fPixelsSize);
 
 		Params params {
 			.luma = planes.GpuAddr(),
-			.chroma = planes.GpuAddr() + (NvU64)fPitch * fHeight,
+			.chroma = planes.GpuAddr() + (NvU64)planesPitch * fHeight,
 			.pixels = pixels.GpuAddr(),
-			.lumaPitch = fPitch,
-			.chromaPitch = fPitch,
+			.lumaPitch = planesPitch,
+			.chromaPitch = planesPitch,
 			.pixelsPitch = fWidth * 4,
 			.width = fWidth,
 			.height = fHeight,
@@ -229,14 +258,14 @@ public:
 			.gV = c.gV,
 			.bU = c.bU,
 		};
-		const NvComputeShader &shader = fProgram.Shader();
+		const NvComputeShader &shader = program.Shader();
 		NvU32 columnsPerGroup = shader.localSize[0] * 4;
 		NvU32 linesPerGroup = shader.localSize[1];
-		NvU64 qmd = fProgram.PrepareLaunch(fSlot.CpuAddr(), fSlot.GpuAddr(), &params, sizeof(params),
+		NvU64 qmd = program.PrepareLaunch(fSlot.CpuAddr(), fSlot.GpuAddr(), &params, sizeof(params),
 			(fWidth + columnsPerGroup - 1) / columnsPerGroup, (fHeight + linesPerGroup - 1) / linesPerGroup, 1);
 
 		WriteSemRelease64(fCmdBuf, fReports.GpuAddr(), fSequence + 1, true, true);
-		WriteComputeLaunch(fCmdBuf, qmd);
+		WriteComputeLaunch(fCmdBuf, fComputeClass, qmd);
 		WriteWaitForIdleFlush(fCmdBuf);
 		if (!timeCopy) {
 			WriteSemRelease64(fCmdBuf, fReports.GpuAddr() + 2 * sizeof(Report), fSequence + 1, true, true);
@@ -314,11 +343,13 @@ int main(int argc, char **argv)
 			}
 		}
 		demo.Upload();
+		demo.MakeP010();
 
-		printf("picture:        %ux%u, pitch %u, %s\n", width, height, pitch, file.empty() ? "generated" : argv[1]);
-		printf("shader:         %s, %u bytes, %u registers, workgroup %ux%u\n", kNv12ToRgb32Shader.name,
-			kNv12ToRgb32Shader.codeSize, kNv12ToRgb32Shader.numGprs, kNv12ToRgb32Shader.localSize[0],
-			kNv12ToRgb32Shader.localSize[1]);
+		printf("picture:       %ux%u, pitch %u, %s\n", width, height, pitch, file.empty() ? "generated" : argv[1]);
+		const NvComputeShader &shader = demo.Shader();
+		printf("shader:         %s, %u bytes, %u registers, workgroup %ux%u\n", shader.name,
+			shader.codeSize, shader.numGprs, shader.localSize[0],
+			shader.localSize[1]);
 
 		size_t pixelsSize = (size_t)width * height * 4;
 		std::vector<NvU8> expected(pixelsSize);
@@ -330,25 +361,27 @@ int main(int argc, char **argv)
 			double cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
 			printf("\n%s, the CPU on one thread: %.1f ms\n", c->name, cpuMs);
 
-			// The last one converts into video memory and has the copy
-			// engine move the result into system memory, timing both.
-			for (int combination = 0; combination < 5; combination++) {
-				bool planesInVideo = (combination & 1) != 0 || combination == 4;
-				bool pixelsInVideo = (combination & 2) != 0 || combination == 4;
+			// The fifth converts into video memory and has the copy engine
+			// move the result into system memory, timing both; the last
+			// converts the P010 picture, which must give the same pixels.
+			for (int combination = 0; combination < 6; combination++) {
+				bool p010 = combination == 5;
+				bool planesInVideo = !p010 && ((combination & 1) != 0 || combination == 4);
+				bool pixelsInVideo = !p010 && ((combination & 2) != 0 || combination == 4);
 				bool timeCopy = combination == 4;
 				NvU64 best = ~(NvU64)0;
 				NvU64 sum = 0;
 				size_t differences = 0;
 				size_t first = 0;
 				for (int i = 0; i < kIterations; i++) {
-					NvU64 ns = demo.Convert(planesInVideo, pixelsInVideo, *c, timeCopy);
+					NvU64 ns = demo.Convert(planesInVideo, pixelsInVideo, *c, timeCopy, p010);
 					sum += ns;
 					best = (ns < best) ? ns : best;
 					if (i == 0) {
 						differences = CountDifferences(demo.Pixels(), expected.data(), pixelsSize, &first);
 					}
 				}
-				printf("  %s memory to %s memory%s: %.3f ms (best %.3f), ",
+				printf("  %s%s memory to %s memory%s: %.3f ms (best %.3f), ", p010 ? "P010, " : "",
 					planesInVideo ? "video " : "system", pixelsInVideo ? "video " : "system",
 					timeCopy ? ", copied to system memory" : "",
 					sum / 1e6 / kIterations, best / 1e6);

@@ -7,7 +7,15 @@
 // nvdecFrameToRGB32(): each chroma pair serves two columns, nothing is
 // interpolated, so the result is the same to the byte.
 //
+// Compiled with -DSAMPLE_BYTES=2 it takes P010 instead (sixteen-bit samples
+// with the value in the top ten bits), of which it keeps the top byte of each
+// sample as nvdecFrameToRGB32() does; `left` then still counts samples.
+//
 // Each invocation converts four pixels of one line.
+
+#ifndef SAMPLE_BYTES
+#define SAMPLE_BYTES 1
+#endif
 
 layout(local_size_x = 64, local_size_y = 4) in;
 
@@ -57,6 +65,18 @@ uint load4(Plane plane, uint offset)
 	return (low >> shift) | (high << (32u - shift));
 }
 
+// Four samples from the sample at any byte offset of a plane, as bytes.
+uint loadSamples4(Plane plane, uint offset)
+{
+#if SAMPLE_BYTES == 1
+	return load4(plane, offset);
+#else
+	uint low = load4(plane, offset);
+	uint high = load4(plane, offset + 4u);
+	return ((low >> 8) & 0xffu) | ((low >> 16) & 0xff00u) | ((high << 8) & 0xff0000u) | (high & 0xff000000u);
+#endif
+}
+
 void main()
 {
 	uint x = gl_GlobalInvocationID.x * 4u;
@@ -65,8 +85,8 @@ void main()
 		return;
 	}
 
-	uint lumas = load4(p.luma, (p.top + y) * p.lumaPitch + p.left + x);
-	uint chromas = load4(p.chroma, ((p.top + y) / 2u) * p.chromaPitch + p.left + x);
+	uint lumas = loadSamples4(p.luma, (p.top + y) * p.lumaPitch + (p.left + x) * uint(SAMPLE_BYTES));
+	uint chromas = loadSamples4(p.chroma, ((p.top + y) / 2u) * p.chromaPitch + (p.left + x) * uint(SAMPLE_BYTES));
 	uvec4 pixels;
 	for (uint k = 0u; k < 4u; k++) {
 		int yy = (int((lumas >> (8u * k)) & 0xffu) - 16) * p.yMul;

@@ -55,6 +55,9 @@ extern "C" {
 #include <nvrm-helpers/NvGpuMemory.h>
 #include <nvrm-helpers/NvOsEvent.h>
 #include <nvrm-helpers/shaders/Nv12ToRgb32Shader.h>
+#include <nvrm-helpers/shaders/Nv12ToRgb32Sm75Shader.h>
+#include <nvrm-helpers/shaders/P010ToRgb32Shader.h>
+#include <nvrm-helpers/shaders/P010ToRgb32Sm75Shader.h>
 
 #include "video/nvdec_drv.h"
 
@@ -165,7 +168,9 @@ struct NvdecEngine {
 	std::unique_ptr<NvChannel> computeChannel;
 	std::unique_ptr<NvCommandBuffer> computeCmdBuf;
 	NvRmObject computeObject;
-	NvComputeProgram computeProgram;
+	NvU32 computeClass {};
+	NvComputeProgram computeProgram8;  // NV12
+	NvComputeProgram computeProgram16; // P010
 	NvGpuMemory computeSlot;
 	NvGpuMemory computeSemaphore;
 	NvGpuMemory computeOutput;
@@ -301,8 +306,13 @@ bool NvdecEngine::SetUpCompute()
 		return false;
 	}
 	try {
-		const NvU32 computeClass = PickComputeClass(dev);
-		computeProgram = NvComputeProgram(dev, channel.VaSpace(), kNv12ToRgb32Shader);
+		// The compute class and the builds of the shaders for the GPU's
+		// shader model: Turing (SM 75, QMD 2.2) or GA10x (SM 86, QMD 3).
+		computeClass = PickComputeClass(dev);
+		computeProgram8 = NvComputeProgram(dev, channel.VaSpace(), computeClass,
+			PickComputeShader(dev, {&kNv12ToRgb32Shader, &kNv12ToRgb32Sm75Shader}));
+		computeProgram16 = NvComputeProgram(dev, channel.VaSpace(), computeClass,
+			PickComputeShader(dev, {&kP010ToRgb32Shader, &kP010ToRgb32Sm75Shader}));
 		computeChannel = std::make_unique<NvChannel>(dev, NV2080_ENGINE_TYPE_GRAPHICS, channel.VaSpace());
 		computeObject = computeChannel->Channel().Alloc(computeClass, nullptr, 0);
 		computeCmdBuf = std::make_unique<NvCommandBuffer>(*computeChannel);
@@ -704,14 +714,14 @@ void nvdecReleaseLinearPlanes(NvdecEngine *engine, void *pin)
 
 
 const uint8_t *nvdecConvertRGB32(NvdecEngine *engine, void *pin, int left, int top, int width, int height, int pitch,
-	const int coefficients[5], size_t *outPitch)
+	int bitDepth, const int coefficients[5], size_t *outPitch)
 {
 	if (pin == nullptr || width <= 0 || height <= 0 || pitch % 4 != 0 || !engine->SetUpCompute()) {
 		return nullptr;
 	}
 	const LinearCopy *copy = static_cast<const LinearCopy*>(pin);
 
-	// The shader's parameters (shaders/nv12_to_rgb32.comp).
+	// The shaders' parameters (shaders/nv12_to_rgb32.comp, for both).
 	struct Params {
 		NvU64 luma;
 		NvU64 chroma;
@@ -757,18 +767,19 @@ const uint8_t *nvdecConvertRGB32(NvdecEngine *engine, void *pin, int left, int t
 			.gV = coefficients[3],
 			.bU = coefficients[4],
 		};
-		const NvComputeShader &shader = engine->computeProgram.Shader();
+		const NvComputeProgram &program = (bitDepth > 8) ? engine->computeProgram16 : engine->computeProgram8;
+		const NvComputeShader &shader = program.Shader();
 		const NvU32 columnsPerGroup = shader.localSize[0] * 4;
 		const NvU32 linesPerGroup = shader.localSize[1];
 		// One conversion at a time, waited for, so the slot is free again.
-		const NvU64 qmd = engine->computeProgram.PrepareLaunch(
+		const NvU64 qmd = program.PrepareLaunch(
 			engine->computeSlot.CpuAddr(), engine->computeSlot.GpuAddr(), &params, sizeof(params),
 			(width + columnsPerGroup - 1) / columnsPerGroup, (height + linesPerGroup - 1) / linesPerGroup, 1
 		);
 
 		NvCommandBuffer &cmd = *engine->computeCmdBuf;
 		const uint64_t ticket = ++engine->computeSequence;
-		WriteComputeLaunch(cmd, qmd);
+		WriteComputeLaunch(cmd, engine->computeClass, qmd);
 		WriteWaitForIdleFlush(cmd);
 		WriteSemRelease64(cmd, engine->computeSemaphore.GpuAddr(), ticket, true);
 		WriteNonStallInterrupt(cmd);

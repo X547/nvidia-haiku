@@ -45,9 +45,12 @@ of the engine and of what was measured on a GTX 1070, is
     caller's buffer on the calling thread (several threads copy no faster).
     The GPU does not write the caller's buffer itself: user pages locked for
     the GPU are not yet safe on Haiku. The result is the same to the byte as
-    the CPU's. The shader is compiled for SM 86 (GA10x); on another GPU,
-    without a copy engine, for ten-bit pictures or with
-    `NVDEC_CPU_CONVERT=1` the CPU converts;
+    the CPU's. The shader is built for SM 86 (GA10x, launched with a version
+    3 QMD on AMPERE_COMPUTE_A/B) and for SM 75 (TU1xx, a version 2.2 QMD on
+    TURING_COMPUTE_A), each for eight-bit (NV12) and ten-bit (P010) pictures,
+    of which it keeps the top byte of each sample as the CPU does; on another
+    GPU, without a copy engine or with `NVDEC_CPU_CONVERT=1` the CPU
+    converts;
   - while pictures are being decoded the engine asks resman for the highest
     P-state (`NV2080_CTRL_CMD_PERF_BOOST`, two seconds, renewed at most once a
     second; cleared when the decoder closes). Decoding a picture every few
@@ -143,6 +146,16 @@ at 23.5 against 36, 720p VP9 at 2.8 against 4.3. With the GPU converting,
 4K VP9 at 12.8 and 720p VP9 at 1.2; the 25 CTS clips that decode give the
 same pictures either way. Small pictures gain nothing: the launch and the
 wait for it cost about as much as converting them on the CPU.
+
+On a Milk-V Titan (riscv64) with a T400 (Turing), per picture through the
+media kit (`tools/mediadecode` with `NVDEC_TIMING=1`), converting to RGB32
+takes at 3840x2160 (VP9) 22 ms on the GPU against 41.5 ms on the CPU, and the
+film plays at 42 pictures a second against 23; at 1920x1080 (H.264 and VP9)
+4.9 ms against 10.8, and at 1280x720 1.3 against 5.1. Of the 22 ms at 4K the
+GPU's part, launch and wait included, is about 8 ms; the rest is copying the
+33 MB of pixels into the caller's buffer, which more threads do not make
+faster there either. With `MEDIADECODE_CHECKSUM=1` the pictures of all six
+films tried there come out the same either way.
 
 Settings, read from the environment of the program playing the video:
 

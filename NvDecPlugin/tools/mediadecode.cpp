@@ -5,6 +5,10 @@
  * does the decoding and this says so.
  *
  * Usage: mediadecode <file> [frames] [out.ppm]
+ *
+ * With MEDIADECODE_CHECKSUM=1 it also prints a checksum of the pixels of every
+ * picture, which is the same however the add-on converted them (on the CPU
+ * with NVDEC_CPU_CONVERT=1, or on the GPU) if they came out the same.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +18,20 @@
 #include <MediaFile.h>
 #include <MediaTrack.h>
 #include <OS.h>
+
+
+// FNV-1a over the visible bytes of each line of a picture.
+static uint64
+checksum(uint64 hash, const uint8* pixels, int width, int height, size_t rowBytes)
+{
+	for (int y = 0; y < height; y++) {
+		const uint8* line = pixels + (size_t)y * rowBytes;
+		for (size_t i = 0; i < (size_t)width * 4; i++)
+			hash = (hash ^ line[i]) * 0x100000001b3ULL;
+	}
+	return hash;
+}
+
 
 int
 main(int argc, char** argv)
@@ -73,6 +91,8 @@ main(int argc, char** argv)
 	if (buffer == NULL)
 		return 1;
 
+	const bool summing = getenv("MEDIADECODE_CHECKSUM") != NULL;
+	uint64 sum = 0xcbf29ce484222325ULL;
 	int64 got = 0;
 	bigtime_t began = system_time();
 	while (got < wanted) {
@@ -84,11 +104,15 @@ main(int argc, char** argv)
 			break;
 		}
 		got += count > 0 ? count : 1;
+		if (summing)
+			sum = checksum(sum, buffer, width, height, rowBytes);
 	}
 	bigtime_t took = system_time() - began;
 	printf("%lld pictures in %.1f ms, %.2f ms each (%.1f a second)\n",
 		got, took / 1000.0, took / 1000.0 / (got > 0 ? got : 1),
 		got * 1000000.0 / (took > 0 ? took : 1));
+	if (summing)
+		printf("checksum of the pictures: %016llx\n", (unsigned long long)sum);
 
 	if (argc > 3) {
 		FILE* out = fopen(argv[3], "wb");

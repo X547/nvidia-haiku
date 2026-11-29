@@ -1,11 +1,12 @@
 // NvRmComputeDemo
 //
 // Runs a compute shader on the graphics engine's compute class without
-// Vulkan: the shader's machine code (shaders/FillShader.h, taken out of NVK
-// by NvShaderDump) is copied into GPU memory, a QMD describing the launch is
-// written next to a constant buffer holding the shader's parameters, and the
-// channel hands the QMD to the compute class. The shader fills a buffer in
-// system memory with a pattern the CPU then checks.
+// Vulkan: the shader's machine code (shaders/FillShader.h for SM 86 and
+// FillSm75Shader.h for SM 75, taken out of NVK by NvShaderDump) is copied
+// into GPU memory, a QMD describing the launch is written next to a constant
+// buffer holding the shader's parameters, and the channel hands the QMD to
+// the compute class. The shader fills a buffer in system memory with a
+// pattern the CPU then checks.
 //
 // The two launches use the same QMD slot with different parameters, so the
 // second shows that rewritten constant buffers are picked up.
@@ -33,6 +34,7 @@ extern "C" {
 #include "NvCompute.h"
 #include "NvGpuMemory.h"
 #include "shaders/FillShader.h"
+#include "shaders/FillSm75Shader.h"
 
 
 struct Params {
@@ -76,7 +78,8 @@ int main()
 
 		NvU32 computeClass = PickComputeClass(dev);
 		NvRmObject compute = channel.Channel().Alloc(computeClass, nullptr, 0);
-		NvComputeProgram program(dev, channel.VaSpace(), kFillShader);
+		const NvComputeShader &shader = PickComputeShader(dev, {&kFillShader, &kFillSm75Shader});
+		NvComputeProgram program(dev, channel.VaSpace(), computeClass, shader);
 
 		NvGpuMemory slot;
 		slot.AllocSystem(dev, channel.VaSpace(), kComputeSlotSize, 0x1000, true);
@@ -90,11 +93,11 @@ int main()
 		printf("compute class:  %#" PRIx32 "\n", computeClass);
 		printf("shader model:   %" PRIu32 "\n", QueryShaderModel(dev));
 		printf("shader:         %s, %" PRIu32 " bytes at %#" PRIx64 ", %" PRIu32 " registers\n",
-			kFillShader.name, kFillShader.codeSize, (uint64_t)program.CodeAddr(), kFillShader.numGprs);
+			shader.name, shader.codeSize, (uint64_t)program.CodeAddr(), shader.numGprs);
 
 		WriteComputeInit(cmdBuf, computeClass);
 
-		NvU32 localSize = kFillShader.localSize[0];
+		NvU32 localSize = shader.localSize[0];
 		int failures = 0;
 		for (NvU64 seq = 1; seq <= 2; seq++) {
 			Params params {
@@ -109,7 +112,7 @@ int main()
 				(kWordCount + localSize - 1) / localSize, 1, 1);
 
 			WriteSemRelease64(cmdBuf, reports.GpuAddr(), seq, true, true);
-			WriteComputeLaunch(cmdBuf, qmd);
+			WriteComputeLaunch(cmdBuf, computeClass, qmd);
 			WriteWaitForIdleFlush(cmdBuf);
 			WriteSemRelease64(cmdBuf, reports.GpuAddr() + sizeof(Report), seq, true, true);
 			cmdBuf.SubmitTo(channel);

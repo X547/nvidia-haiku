@@ -358,14 +358,14 @@ nvdecFrameToRGB32OnGpu(NvdecEngine *engine, NvdecConvertPool *pool,
 	void *pin, const NvdecFrame *frame, uint8_t *out, size_t outPitch,
 	NvdecColorRange range)
 {
-	if (pin == NULL || !frame->linear || frame->bitDepth > 8)
+	if (pin == NULL || !frame->linear)
 		return false;
 	const Coefficients *c = (range == NVDEC_RANGE_BT709) ? &kBT709 : &kBT601;
 	const int coefficients[5] = { c->yMul, c->rV, c->gU, c->gV, c->bU };
 	size_t sourcePitch;
 	const uint8_t *source = nvdecConvertRGB32(engine, pin, frame->cropLeft,
-		frame->cropTop, frame->width, frame->height, frame->pitch, coefficients,
-		&sourcePitch);
+		frame->cropTop, frame->width, frame->height, frame->pitch,
+		frame->bitDepth, coefficients, &sourcePitch);
 	if (source == NULL)
 		return false;
 	convertThreaded(pool, frame, out, outPitch, range, 4, source, sourcePitch);

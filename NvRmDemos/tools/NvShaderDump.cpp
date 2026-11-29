@@ -3,7 +3,7 @@
 // Compiles a SPIR-V compute shader with NVK and writes the machine code it
 // got, with what launching it needs, as a C++ header for NvCompute.h:
 //
-//   NvShaderDump <shader.spv> <Name> <out.h>
+//   NvShaderDump [--sm <model>] <shader.spv> <Name> <out.h>
 //
 // declares kNameShader. The code comes out of a pipeline binary
 // (VK_KHR_pipeline_binary), whose data is NVK's serialised shader. The
@@ -12,13 +12,22 @@
 // launch helpers provide, and they fill only its push constants. Anything
 // else the shader would need is refused here rather than at launch.
 //
+// NVK compiles for the shader model of the GPU it runs on. `--sm 75` makes it
+// compile for another one, Turing's here, by answering its question for the
+// GPU's shader model and warps per SM (NV0080_CTRL_CMD_GR_GET_INFO_V2) with
+// that model's: this program defines __ioctl, which the runtime loader then
+// binds NVK's ioctl calls to ahead of libroot's. Nothing is run on the GPU,
+// so the shader only needs compiling, which NAK does from those two values.
+//
 // The serialised layout is NVK's (nvk_shader_serialize) and NAK's
 // (struct nak_shader_info) of the Mesa this runs on; the offsets below are
 // checked against what can be checked and must follow Mesa if it changes.
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <fstream>
 #include <regex>
@@ -27,6 +36,68 @@
 #include <vector>
 
 #include <vulkan/vulkan.h>
+
+extern "C" {
+#include "nvtypes.h"
+#include "nvos.h"
+#include "nv_escape.h"
+#include "nv-haiku.h"
+#include "ctrl/ctrl0080/ctrl0080gr.h"
+}
+
+
+// The shader model to report to NVK instead of the GPU's, major * 10 +
+// minor, and its warps per SM; 0 to report the GPU's.
+static uint32_t sFakeSm = 0;
+static uint32_t sFakeWarpsPerSm = 0;
+
+extern "C" status_t _kern_ioctl(int fd, uint32 cmd, void *data, size_t length);
+
+// libroot's __ioctl, which NVK's ioctl() calls come to, with the answer to
+// the GR info query changed for --sm.
+extern "C" __attribute__((visibility("default"))) int __ioctl(int fd, ulong cmd, void *argument, size_t size)
+{
+	status_t status = _kern_ioctl(fd, cmd, argument, size);
+	if (status < 0) {
+		errno = status;
+		return -1;
+	}
+	if (sFakeSm == 0 || cmd != NV_HAIKU_BASE + NV_ESC_RM_CONTROL || size != sizeof(NVOS54_PARAMETERS)) {
+		return status;
+	}
+	auto control = (NVOS54_PARAMETERS*)argument;
+	if (control->cmd != NV0080_CTRL_CMD_GR_GET_INFO_V2 || control->status != NV_OK
+		|| control->paramsSize != sizeof(NV0080_CTRL_GR_GET_INFO_V2_PARAMS)) {
+		return status;
+	}
+	auto info = (NV0080_CTRL_GR_GET_INFO_V2_PARAMS*)NvP64_VALUE(control->params);
+	for (NvU32 i = 0; i < info->grInfoListSize && i < NV0080_CTRL_GR_INFO_MAX_SIZE; i++) {
+		switch (info->grInfoList[i].index) {
+			case NV0080_CTRL_GR_INFO_INDEX_SM_VERSION:
+				info->grInfoList[i].data = (sFakeSm / 10) << 8 | (sFakeSm % 10);
+				break;
+			case NV0080_CTRL_GR_INFO_INDEX_MAX_WARPS_PER_SM:
+				info->grInfoList[i].data = sFakeWarpsPerSm;
+				break;
+		}
+	}
+	return status;
+}
+
+
+// The warps an SM of a shader model runs at most, from NVIDIA's CUDA tables.
+static uint32_t MaxWarpsPerSm(uint32_t sm)
+{
+	switch (sm) {
+		case 70: case 80: case 90:
+			return 64;
+		case 75:
+			return 32;
+		case 86: case 87: case 89:
+			return 48;
+	}
+	throw std::runtime_error("no warps per SM known for SM " + std::to_string(sm));
+}
 
 
 // struct nak_shader_info
@@ -401,14 +472,27 @@ static void WriteHeader(const std::vector<uint8_t> &blob, const char *spvPath, c
 
 int main(int argc, char **argv)
 {
+	const char *program = argv[0];
+	if (argc == 6 && strcmp(argv[1], "--sm") == 0) {
+		sFakeSm = (uint32_t)strtoul(argv[2], nullptr, 10);
+		argc -= 2;
+		argv += 2;
+	}
 	if (argc != 4) {
-		fprintf(stderr, "usage: %s <shader.spv> <Name> <out.h>\n", argv[0]);
+		fprintf(stderr, "usage: %s [--sm <model>] <shader.spv> <Name> <out.h>\n", program);
 		return 2;
 	}
 	try {
+		if (sFakeSm != 0) {
+			sFakeWarpsPerSm = MaxWarpsPerSm(sFakeSm);
+		}
 		std::vector<uint8_t> spirv = ReadFile(argv[1]);
 		Vulkan vk;
 		std::vector<uint8_t> blob = CompileWithNvk(vk, spirv);
+		if (sFakeSm != 0 && Read<uint8_t>(blob, kInfoSm) != sFakeSm) {
+			throw std::runtime_error("NVK compiled for SM " + std::to_string(Read<uint8_t>(blob, kInfoSm))
+				+ ", not for the SM " + std::to_string(sFakeSm) + " asked for");
+		}
 		WriteHeader(blob, argv[1], argv[2], argv[3]);
 		return 0;
 	} catch (const std::exception &ex) {
